@@ -1,0 +1,131 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* The two queues of the MP4 worker (n3_avc.h). Each has one producer and one consumer thread.
+ *
+ * Pictures:  shared memory -> avc_raws -> scaling and encoder
+ * H.264:     encoder -> avc_ring -> file
+ *
+ * Without the first, a picture that took a little longer than a frame to prepare cost the next one; without the
+ * second, so did every fsync. Clips from the goggles lost 8-10 % that way (docs/ANALOG_RESEARCH.md §25). */
+#ifndef N3_AVC_QUEUE_H
+#define N3_AVC_QUEUE_H
+
+#include <stdatomic.h>
+#include <stdint.h>
+#include <string.h>
+
+/* ---- Pictures ---- */
+#define AVC_RAW_N 8u /* 133 ms; the longest gap in the 2026-12-14 clips was 117 ms */
+typedef struct {
+    sdr_shm3_slot_t sl;
+    uint32_t freq_mhz;
+    int32_t signal_db;
+    uint32_t ovl[SHM3_OVL_W * SHM3_OVL_H];
+    uint32_t pixels[SHM3_MAX_W * SHM3_MAX_H];
+} avc_raw;
+typedef struct {
+    avc_raw q[AVC_RAW_N];
+    _Atomic unsigned head, tail;
+    _Atomic unsigned lost; /* pictures published but never queued */
+    unsigned seq, gen;
+    int primed;            /* seq is valid; cleared when the daemon re-creates the shared memory */
+} avc_raws;
+
+/* Copy the newest picture if it was not taken yet. 1 = queued. A full queue leaves it for the next call. */
+static int avc_raw_take(avc_raws *r, const sdr_shm3_t *s, int osd) {
+    const unsigned seq = __atomic_load_n(&s->commit_seq, __ATOMIC_ACQUIRE);
+    const unsigned tail = atomic_load(&r->tail);
+    if (!seq || (r->primed && seq == r->seq) || tail - atomic_load(&r->head) >= AVC_RAW_N)
+        return 0;
+    const unsigned slot = __atomic_load_n(&s->active_slot, __ATOMIC_ACQUIRE) % SHM3_NSLOTS;
+    const unsigned gen = __atomic_load_n(&s->slot[slot].gen, __ATOMIC_ACQUIRE);
+    if (r->primed && gen == r->gen) { /* taken already, between the daemon's two stores */
+        r->seq = seq;
+        return 0;
+    }
+    avc_raw *q = &r->q[tail % AVC_RAW_N];
+    q->sl = s->slot[slot];
+    if (s->magic != SDR_SHM3_MAGIC || !gen || q->sl.w != CANVAS_W || q->sl.stride != CANVAS_W || !q->sl.h ||
+        q->sl.h > SHM3_MAX_H || (q->sl.fmt & SHM3_FMT_UI))
+        return 0;
+    q->freq_mhz = s->freq_mhz;
+    q->signal_db = s->signal_db;
+    memcpy(q->pixels, s->pixels[slot], (size_t)q->sl.h * q->sl.stride * ((q->sl.fmt & SHM3_FMT_YUV) ? 2u : 4u));
+    if (osd)
+        memcpy(q->ovl, s->ovl, sizeof q->ovl);
+    atomic_thread_fence(memory_order_acquire);
+    if (__atomic_load_n(&s->slot[slot].gen, __ATOMIC_ACQUIRE) != gen)
+        return 0; /* overwritten while copying: a newer one is there */
+    if (r->primed && seq - r->seq < 1000u)
+        atomic_fetch_add(&r->lost, seq - r->seq - 1u);
+    r->seq = seq;
+    r->gen = gen;
+    r->primed = 1;
+    atomic_store(&r->tail, tail + 1u);
+    return 1;
+}
+static avc_raw *avc_raw_head(avc_raws *r) {
+    const unsigned head = atomic_load(&r->head);
+    return head == atomic_load(&r->tail) ? NULL : &r->q[head % AVC_RAW_N];
+}
+static void avc_raw_drop(avc_raws *r) {
+    atomic_fetch_add(&r->head, 1u);
+}
+
+/* ---- Encoded data ---- */
+#define AVC_RING_BYTES (8u << 20) /* 5 s at 12 Mbit/s */
+#define AVC_RING_N 512u
+typedef struct {
+    const uint8_t *p;
+    uint32_t len, total; /* frame bytes; with the extra data behind it */
+    int64_t ts;
+    uint32_t flags;
+} avc_chunk;
+typedef struct {
+    uint8_t data[AVC_RING_BYTES];
+    avc_chunk c[AVC_RING_N];
+    uint32_t take[AVC_RING_N]; /* ring bytes each chunk holds, with the unused end before a wrap */
+    _Atomic unsigned head, tail;
+    _Atomic uint32_t used;
+    uint32_t at, peak;
+} avc_ring;
+
+/* Queue n frame bytes, and m bytes of extra data at the next multiple of 4. 0 = no room, nothing changed. */
+static int avc_ring_push(avc_ring *r, const uint8_t *p, uint32_t n, const uint8_t *extra, uint32_t m,
+                         int64_t ts, uint32_t flags) {
+    const unsigned tail = atomic_load(&r->tail);
+    const uint32_t gap = m ? ((n + 3u) & ~3u) - n : 0, total = n + gap + m;
+    /* wrap when the chunk does not fit before the end, also when the last one ended exactly there (skip 0) */
+    const int wrap = total > AVC_RING_BYTES - r->at;
+    const uint32_t skip = wrap ? AVC_RING_BYTES - r->at : 0;
+    const uint32_t used = atomic_load(&r->used);
+    if (tail - atomic_load(&r->head) >= AVC_RING_N || total > AVC_RING_BYTES - used ||
+        skip > AVC_RING_BYTES - used - total)
+        return 0;
+    const uint32_t at = wrap ? 0 : r->at;
+    memcpy(r->data + at, p, n);
+    if (m) {
+        memset(r->data + at + n, 0, gap);
+        memcpy(r->data + at + n + gap, extra, m);
+    }
+    r->c[tail % AVC_RING_N] = (avc_chunk){.p = r->data + at, .len = n, .total = total, .ts = ts, .flags = flags};
+    r->take[tail % AVC_RING_N] = skip + total;
+    r->at = at + total;
+    const uint32_t now = atomic_fetch_add(&r->used, skip + total) + skip + total;
+    if (now > r->peak)
+        r->peak = now;
+    atomic_store(&r->tail, tail + 1u);
+    return 1;
+}
+static int avc_ring_peek(avc_ring *r, avc_chunk *c) {
+    const unsigned head = atomic_load(&r->head);
+    if (head == atomic_load(&r->tail))
+        return 0;
+    *c = r->c[head % AVC_RING_N];
+    return 1;
+}
+static void avc_ring_pop(avc_ring *r) {
+    const unsigned head = atomic_load(&r->head);
+    atomic_fetch_sub(&r->used, r->take[head % AVC_RING_N]);
+    atomic_store(&r->head, head + 1u);
+}
+#endif

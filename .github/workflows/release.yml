@@ -1,0 +1,211 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Signed Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and publish (e.g. v0.6.0; defaults to current ref)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+# A manual run names the tag to release. Check that tag out, not the branch the run was started
+# from, so the build, the version check and the published release all belong to the same commit.
+env:
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+  RELEASE_REF: ${{ inputs.tag || github.ref }}
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ env.RELEASE_REF }}
+
+      - name: Verify SHA256SUMS manifests & script line endings
+        run: |
+          set -e
+          (cd device/prebuilt && sha256sum -c SHA256SUMS.txt)
+          (cd device/prebuilt/analog && sha256sum -c SHA256SUMS.txt)
+          (cd host/dxgi-nvenc-sender && sha256sum -c SHA256SUMS.txt)
+          if grep -l $'\r' device/analog-sdr/*.sh device/prebuilt/analog/*.sh; then
+            echo "CRLF found in device shell scripts"; exit 1
+          fi
+
+      - name: Verify tag matches package __version__
+        run: |
+          TAG="$RELEASE_TAG"
+          VER="$(python3 -c 'import sys; sys.path.insert(0, "src"); import openn3display; print(openn3display.__version__)')"
+          echo "Tag: $TAG  Package version: $VER"
+          if [ "$TAG" != "v$VER" ]; then
+            echo "::error::Release tag '$TAG' does not match openn3display.__version__ ('v$VER')"
+            exit 1
+          fi
+
+  build-and-publish:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    needs: [verify]
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ env.RELEASE_REF }}
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+
+      - name: Install Python dependencies and run tests
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install -e .
+          pytest -v -rs
+
+      - name: Install FFmpeg and stage verified Zadig 2.9 for Portable build
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          # Ensure ADB is on PATH (pre-installed in Android SDK on windows-latest)
+          if (-not (Get-Command adb -ErrorAction SilentlyContinue)) {
+            $sdkAdb = "C:\Android\android-sdk\platform-tools"
+            if (Test-Path (Join-Path $sdkAdb "adb.exe")) {
+              "$sdkAdb" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+              $env:PATH = "$sdkAdb;$env:PATH"
+            } else {
+              choco install adb -y --no-progress
+            }
+          }
+          # Download full Gyan.dev FFmpeg essentials ZIP so LICENSE and README.txt sit beside bin\ffmpeg.exe
+          $ffZip = Join-Path $env:RUNNER_TEMP "ffmpeg-release-essentials.zip"
+          $ffOut = Join-Path $env:RUNNER_TEMP "ffmpeg-dist"
+          Invoke-WebRequest -Uri "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" -OutFile $ffZip
+          Expand-Archive -Path $ffZip -DestinationPath $ffOut -Force
+          $ffBin = (Get-ChildItem -Path $ffOut -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1).DirectoryName
+          if (-not $ffBin) { throw "ffmpeg.exe not found inside $ffOut" }
+          "$ffBin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          Write-Host "Staged full FFmpeg build at $ffBin"
+
+          # Download Zadig 2.9 and verify its pinned SHA-256 (build_exe.ps1 re-checks it too)
+          New-Item -ItemType Directory -Force -Path "host\tools" | Out-Null
+          $zadig = "host\tools\zadig-2.9.exe"
+          Invoke-WebRequest -Uri "https://github.com/pbatard/libwdi/releases/download/v1.5.1/zadig-2.9.exe" -OutFile $zadig
+          $want = "4ECAA95DF3DA3621486A043AEF8B3050B8BAFE7C901402871E816229EF82039B"
+          $got = (Get-FileHash -Path $zadig -Algorithm SHA256).Hash.ToUpperInvariant()
+          if ($got -ne $want) { throw "Zadig SHA-256 mismatch: expected $want, got $got" }
+
+          # Clone MIT OpenDJI at pinned commit for /vendor transactional menu install (vendor_push.py + duml/)
+          $odjiDir = Join-Path $env:RUNNER_TEMP "OpenDJI"
+          if (Test-Path $odjiDir) { Remove-Item $odjiDir -Recurse -Force }
+          git clone --no-checkout https://github.com/LAP87/OpenDJI.git $odjiDir
+          if ($LASTEXITCODE -ne 0) { throw "Failed to clone OpenDJI" }
+          git -C $odjiDir checkout df7329008bcc5aa7f85f3a077b347ce949a42c9b
+          if ($LASTEXITCODE -ne 0) { throw "Failed to checkout pinned OpenDJI commit" }
+          if (-not (Test-Path (Join-Path $odjiDir "tools\root\vendor_push.py"))) {
+            throw "vendor_push.py missing from OpenDJI checkout"
+          }
+          Write-Host "Staged OpenDJI (df73290) at $odjiDir"
+
+      - name: Build SingleExe and Portable Windows ZIPs + SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $odjiDir = Join-Path $env:RUNNER_TEMP "OpenDJI"
+          .\build_exe.ps1 -StrictRelease -OpenDjiRoot $odjiDir
+          .\build_exe.ps1 -Portable -StrictRelease -OpenDjiRoot $odjiDir
+          foreach ($f in @(
+            "dist\N3Hub-Portable-Windows-x64.zip",
+            "dist\N3Hub-SingleExe-Windows-x64.zip",
+            "dist\SHA256SUMS.txt"
+          )) {
+            if (-not (Test-Path $f)) { throw "Missing release artifact: $f" }
+          }
+          # Verify required runtime files are actually inside the Portable ZIP
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path "dist\N3Hub-Portable-Windows-x64.zip"))
+          try {
+            $entries = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+            foreach ($e in $zip.Entries) { [void]$entries.Add($e.FullName.Replace('\', '/')) }
+            $required = @(
+              "N3Hub/N3Hub.exe",
+              "N3Hub/FILES.sha256",
+              "N3Hub/bin/ffmpeg.exe",
+              "N3Hub/bin/adb.exe",
+              "N3Hub/bin/AdbWinApi.dll",
+              "N3Hub/bin/n3_dxgi_nvenc.exe",
+              "N3Hub/bin/zadig-2.9.exe",
+              "N3Hub/opendji/tools/root/vendor_push.py",
+              "N3Hub/opendji/tools/duml/duml/__init__.py",
+              "N3Hub/source/pyproject.toml",
+              "N3Hub/_internal/device/prebuilt/analog/s2_ap_hook.bin",
+              "N3Hub/_internal/device/prebuilt/analog/s2_cp_hook_n3.bin",
+              "N3Hub/_internal/device/prebuilt/analog/n3_lk_load",
+              "N3Hub/_internal/device/prebuilt/analog/s2_sdr_daemon",
+              "N3Hub/_internal/device/prebuilt/analog/n3_analog_disp"
+            )
+            $missing = @($required | Where-Object { -not $entries.Contains($_) })
+            if ($missing.Count -gt 0) {
+              throw ("Portable ZIP is missing required files: " + ($missing -join ", "))
+            }
+            Write-Host "Verified all $($required.Count) required files inside Portable ZIP."
+          } finally {
+            $zip.Dispose()
+          }
+          Get-Content "dist\SHA256SUMS.txt"
+
+      - name: Sign SHA256SUMS.txt with RSA-3072 release key
+        shell: pwsh
+        env:
+          RELEASE_SIGNING_KEY_PEM: ${{ secrets.RELEASE_SIGNING_KEY_PEM }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (-not $env:RELEASE_SIGNING_KEY_PEM) {
+            throw "GitHub Actions secret RELEASE_SIGNING_KEY_PEM is not set. Add it in Settings -> Secrets and variables -> Actions."
+          }
+          $keyPath = Join-Path $env:RUNNER_TEMP "n3hub-release-key.pem"
+          try {
+            $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+            [System.IO.File]::WriteAllText($keyPath, $env:RELEASE_SIGNING_KEY_PEM.Trim() + "`n", $utf8NoBom)
+            powershell -NoProfile -ExecutionPolicy Bypass -File tools\sign_release.ps1 `
+              -Sign dist\SHA256SUMS.txt -Key $keyPath
+            if ($LASTEXITCODE -ne 0) { throw "sign_release.ps1 failed (exit $LASTEXITCODE)" }
+          } finally {
+            if (Test-Path -LiteralPath $keyPath) {
+              Remove-Item -LiteralPath $keyPath -Force
+            }
+          }
+          if (-not (Test-Path "dist\SHA256SUMS.txt.sig")) {
+            throw "Missing dist\SHA256SUMS.txt.sig after signing"
+          }
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = $env:RELEASE_TAG
+          $assets = @(
+            "dist\N3Hub-Portable-Windows-x64.zip",
+            "dist\N3Hub-SingleExe-Windows-x64.zip",
+            "dist\SHA256SUMS.txt",
+            "dist\SHA256SUMS.txt.sig"
+          )
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag @assets --clobber
+          } else {
+            gh release create $tag @assets --title "N3Hub $tag" --generate-notes
+          }
+          if ($LASTEXITCODE -ne 0) { throw "gh release failed (exit $LASTEXITCODE)" }
